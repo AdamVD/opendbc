@@ -9,13 +9,16 @@ The helpers are tested first, then the same cases through CarInterface.update, w
 helper tests alone still pass with the block in CarState.update deleted.
 
 Ported from the Odyssey fork's opendbc 8e602a67b (pytest) to unittest; one test method per pytest case, so the
-collected count is the same (13).
+ported count is the same (13). TestRackLockoutFromCan is new: the same path driven by CAN bytes.
 """
 import copy
 import unittest
 
-from opendbc.car import DT_CTRL, gen_empty_fingerprint
+from opendbc.can import CANPacker
+from opendbc.car import DT_CTRL, Bus, gen_empty_fingerprint
+from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.car_helpers import interfaces
+from opendbc.car.honda.values import DBC
 from opendbc.car.honda.carstate import RACK_LOCKOUT_MIN_SPEED, RACK_LOCKOUT_RESUME_DELAY, step_rack_lockout, update_rack_lockout
 
 FAST = RACK_LOCKOUT_MIN_SPEED + 1.0
@@ -116,6 +119,52 @@ class TestRackLockout(unittest.TestCase):
   def test_other_hondas_are_untouched(self):
     CI = _interface("HONDA_PILOT")
     self.assertEqual(_step(CI, "LOW_SPEED_LOCKOUT", FAST), (False, False))
+
+
+class TestRackLockoutFromCan(unittest.TestCase):
+  """The same path with nothing stubbed: real STEER_STATUS / WHEEL_SPEEDS / ENGINE_DATA frames packed with the Odyssey
+  DBC, through CarInterface.update's CAN parsers, value mapping and speed filter. STEER_STATUS raw codes as the rack
+  sends them: 0 normal, 2 no_torque_alert_1, 3 low_speed_lockout, 4 no_torque_alert_2."""
+  NORMAL, NO_TORQUE_ALERT_1, LOW_SPEED_LOCKOUT, NO_TORQUE_ALERT_2 = 0, 2, 3, 4
+
+  def setUp(self):
+    self.CI = _interface("HONDA_ODYSSEY")
+    self.packer = CANPacker(DBC["HONDA_ODYSSEY"][Bus.pt])
+    self.counter = 0
+    self.nanos = 0
+
+  def _step(self, steer_status, v_ego, frames=1):
+    for _ in range(frames):
+      kph = v_ego * CV.MS_TO_KPH
+      msgs = [
+        self.packer.make_can_msg("STEER_STATUS", 0, {"STEER_STATUS": steer_status, "COUNTER": self.counter % 4}),
+        self.packer.make_can_msg("WHEEL_SPEEDS", 0, {f"WHEEL_SPEED_{w}": kph for w in ("FL", "FR", "RL", "RR")}),
+        self.packer.make_can_msg("ENGINE_DATA", 0, {"XMISSION_SPEED": kph, "COUNTER": self.counter % 4}),
+      ]
+      self.counter += 1
+      self.nanos += int(DT_CTRL * 1e9)
+      CS, CS_SP = self.CI.update([(self.nanos, msgs)])
+    return CS.steerFaultTemporary, CS_SP.steerRackLockout, CS.vEgo
+
+  def test_lockout_from_can(self):
+    fast, slow = 25.0, 2.0                                     # m/s; ~56 mph and ~4.5 mph
+    fault, lockout, v = self._step(self.NORMAL, fast, frames=300)  # let the speed filter settle
+    self.assertAlmostEqual(fast, v, delta=0.1)
+    self.assertEqual((False, False), (fault, lockout))
+    self.assertEqual((False, False), self._step(self.NO_TORQUE_ALERT_2, fast)[:2])
+    self.assertEqual((True, False), self._step(self.NO_TORQUE_ALERT_1, fast)[:2])
+    self.assertEqual((True, True), self._step(self.LOW_SPEED_LOCKOUT, fast)[:2])
+    # held through slowing down while the rack stays locked out
+    for _ in range(300):
+      fault, lockout, v = self._step(self.LOW_SPEED_LOCKOUT, slow)
+      self.assertEqual((True, True), (fault, lockout))
+    self.assertLess(v, RACK_LOCKOUT_MIN_SPEED)
+    # rack back to normal: RESUME_FRAMES - 1 more frames held off, then released
+    for _ in range(RESUME_FRAMES - 1):
+      self.assertEqual((True, True), self._step(self.NORMAL, slow)[:2])
+    self.assertEqual((False, False), self._step(self.NORMAL, slow)[:2])
+    # below the threshold the status keeps its ordinary meaning
+    self.assertEqual((False, False), self._step(self.LOW_SPEED_LOCKOUT, slow)[:2])
 
 
 # pytest.mark.parametrize("status", OTHER_STATUSES) in the original: one test method per status
