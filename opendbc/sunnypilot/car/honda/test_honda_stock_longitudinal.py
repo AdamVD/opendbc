@@ -27,21 +27,30 @@ CANCEL, RES_ACCEL = 2, 4
 OPENPILOT_LONG_ADDRS = {0x1FA, 0x30C, 0x200, 0xE5, 0x39F, 0x1DF, 0x1EF, 0x1C8, 0x18DAB0F1}
 
 
-def get_interface(car_name, params_list):
+NIDEC_CARS = sorted(c for c in CAR if c.config.flags & HondaFlags.NIDEC)
+OTHER_HONDAS = sorted(c for c in CAR if not c.config.flags & HondaFlags.NIDEC)
+
+
+def get_interface(car_name, params_list, alpha_long=False, extra_addrs=()):
   CarInterface = interfaces[car_name]
   fingerprint = gen_empty_fingerprint()
   fingerprint[0][0x1a3] = 8  # GEARBOX_AUTO present: automatic transmission
-  CP = CarInterface.get_params(car_name, fingerprint, [], False, False, False)
-  CP_SP = CarInterface.get_params_sp(CP, car_name, fingerprint, [], False, False, False)
+  for addr in extra_addrs:
+    fingerprint[0][addr] = 8
+  CP = CarInterface.get_params(car_name, fingerprint, [], alpha_long, False, False)
+  CP_SP = CarInterface.get_params_sp(CP, car_name, fingerprint, [], alpha_long, False, False)
   setup_interfaces(CarInterface, CP, CP_SP, params_list)
   return CarInterface, CP, CP_SP
 
 
 class TestHondaStockLongitudinalParams(unittest.TestCase):
-  # card passes params.get(key, return_default=True): a bool for this BOOL key; strings are accepted too
-  @parameterized("value, enabled", [(True, True), ("1", True), (1, True), (False, False), ("0", False), (0, False), (None, False)])
+  # card passes params.get(key, return_default=True): a bool for this BOOL key (b"1" -> True, anything else -> False).
+  # Strings, ints and bytes are accepted too. "absent" = the key is not in the list at all (a superproject that does not
+  # know the param, or a test harness): mode off, i.e. the base's behavior.
+  @parameterized("value, enabled", [(True, True), ("1", True), (1, True), (b"1", True), ("true", True),
+                                    (False, False), ("0", False), (0, False), (b"0", False), ("false", False), ("absent", False)])
   def test_param_sets_the_mode(self, value, enabled):
-    params = [] if value is None else [{PARAM: value}]
+    params = [] if value == "absent" else [{PARAM: value}]
     _, CP, CP_SP = get_interface(CAR.HONDA_ODYSSEY, params)
     self.assertEqual(not enabled, CP.openpilotLongitudinalControl)
     self.assertEqual(enabled, bool(CP_SP.flags & HondaFlagsSP.STOCK_LONGITUDINAL))
@@ -50,6 +59,33 @@ class TestHondaStockLongitudinalParams(unittest.TestCase):
     self.assertEqual(CarParams.SafetyModel.hondaNidec, CP.safetyConfigs[-1].safetyModel)
     self.assertEqual(0, CP.safetyConfigs[-1].safetyParam)
     self.assertTrue(CP.pcmCruise)
+
+  # present but unreadable: never crash car startup, and fall back to the factory ACC (the owner's default for this car)
+  @parameterized("value", [None, "", "2", 2, "yes please", b"\xff", 1.5, [1]])
+  def test_malformed_value_is_factory_acc(self, value):
+    _, CP, CP_SP = get_interface(CAR.HONDA_ODYSSEY, [{PARAM: value}])
+    self.assertFalse(CP.openpilotLongitudinalControl)
+    self.assertTrue(CP_SP.flags & HondaFlagsSP.STOCK_LONGITUDINAL)
+    self.assertTrue(CP_SP.safetyParam & HondaSafetyFlagsSP.STOCK_LONGITUDINAL)
+
+  def test_every_nidec_takes_the_mode(self):
+    for car in NIDEC_CARS:
+      with self.subTest(car=car):
+        _, CP, CP_SP = get_interface(car, [{PARAM: True}])
+        self.assertFalse(CP.openpilotLongitudinalControl)
+        self.assertTrue(CP.pcmCruise)
+        self.assertEqual(HondaSafetyFlagsSP.STOCK_LONGITUDINAL, CP_SP.safetyParam & HondaSafetyFlagsSP.STOCK_LONGITUDINAL)
+
+  def test_other_hondas_ignore_the_param(self):
+    # Bosch (and anything not Nidec): CarParams and CarParamsSP identical to the base whatever the value
+    for car in OTHER_HONDAS:
+      for alpha_long in (False, True):
+        _, CP_off, CP_SP_off = get_interface(car, [], alpha_long)
+        for value in (True, "1", None, "garbage"):
+          with self.subTest(car=car, alpha_long=alpha_long, value=value):
+            _, CP, CP_SP = get_interface(car, [{PARAM: value}], alpha_long)
+            self.assertEqual(CP_off.to_dict(), CP.to_dict())  # CarParams is a capnp builder here
+            self.assertEqual(CP_SP_off, CP_SP)
 
   def test_other_brands_ignore_the_param(self):
     _, CP, CP_SP = get_interface("TOYOTA_RAV4_TSS2", [{PARAM: True}])
@@ -60,8 +96,9 @@ class TestHondaStockLongitudinalParams(unittest.TestCase):
 class TestHondaStockLongitudinalTx(unittest.TestCase):
   """Everything the CarController sends is accepted by the panda safety model (cf. test_models.test_panda_safety_tx_cases)."""
 
-  def _setup(self, car_name, stock_long):
-    CarInterface, CP, CP_SP = get_interface(car_name, [{PARAM: stock_long}])
+  def _setup(self, car_name, stock_long, alpha_long=False, extra_addrs=()):
+    params = [] if stock_long == "absent" else [{PARAM: stock_long}]
+    CarInterface, CP, CP_SP = get_interface(car_name, params, alpha_long, extra_addrs)
     self.CarInterface, self.CP, self.CP_SP = CarInterface, CP, CP_SP
     self.safety = libsafety_py.libsafety
     self.safety.set_current_safety_param_sp(CP_SP.safetyParam)
@@ -133,6 +170,30 @@ class TestHondaStockLongitudinalTx(unittest.TestCase):
     self.assertEqual(1, len(buttons))
     addr, dat, bus = buttons[0]
     self.assertFalse(self.safety.safety_tx_hook(libsafety_py.make_CANPacket(addr, bus, dat)))
+
+  def _scenarios(self, seconds=1.0):
+    """idle; steering + longitudinal with controls allowed; cancel with controls off. Every frame must pass the panda."""
+    sent = self._run(structs.CarControl().as_reader(), seconds)
+    self.safety.set_controls_allowed(True)
+    for accel in (1.0, -2.0):
+      CC = structs.CarControl(latActive=True, enabled=True, longActive=True, actuators=structs.CarControl.Actuators(torque=0.5, accel=accel))
+      sent += self._run(CC.as_reader(), seconds)
+    self.safety.set_cruise_engaged_prev(True)
+    self.safety.set_controls_allowed(False)
+    sent += self._run(structs.CarControl(cruiseControl=structs.CarControl.CruiseControl(cancel=True)).as_reader(), seconds)
+    return sent
+
+  def test_other_hondas_frames_identical_with_the_param(self):
+    # Bosch with and without alpha longitudinal: what the controller sends does not depend on the param, and the panda
+    # (configured from the resulting CarParams/CarParamsSP, as pandad does) accepts all of it
+    for car in OTHER_HONDAS:
+      for alpha_long in (False, True):
+        self._setup(car, "absent", alpha_long)
+        sent_off = self._scenarios()
+        for value in (True, "garbage"):
+          with self.subTest(car=car, alpha_long=alpha_long, value=value):
+            self._setup(car, value, alpha_long)
+            self.assertEqual(sent_off, self._scenarios())
 
   def test_odyssey_mode_off_is_openpilot_longitudinal(self):
     # mode off: the base's own Nidec openpilot longitudinal path, accepted by the base's safety TX list

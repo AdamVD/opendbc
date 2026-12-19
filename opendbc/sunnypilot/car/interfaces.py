@@ -11,6 +11,7 @@ from typing import NamedTuple
 from collections.abc import Callable
 
 from opendbc.car import structs
+from opendbc.car.carlog import carlog
 from opendbc.car.can_definitions import CanRecvCallable, CanSendCallable
 from opendbc.car.chrysler.values import ChryslerFlags
 from opendbc.car.ford.values import FordFlags
@@ -184,9 +185,37 @@ def _initialize_stop_and_go(CP: structs.CarParams, CP_SP: structs.CarParamsSP, p
       CP_SP.safetyParam |= SubaruSafetyFlagsSP.STOP_AND_GO
 
 
+_PARAM_TRUE = (True, 1, "1", "true", b"1", b"true")
+_PARAM_FALSE = (False, 0, "0", "false", b"0", b"false")
+
+
+def _honda_stock_longitudinal_param(params_dict: dict) -> bool:
+  """HondaEnforceStockLongitudinal as read for a Nidec Honda.
+
+  Absent (the superproject does not pass the key): False, the base's openpilot longitudinal, so a caller that does not
+  know the param gets the base's behavior. Present: True/1/"1"/"true" -> True, False/0/"0"/"false" -> False (card passes
+  params.get(key, return_default=True), a bool for this BOOL key). Present but anything else (None, "", "2", ...): True,
+  the factory ACC, which is the owner's default for this setting; never an exception, which would stop car startup.
+  """
+  if "HondaEnforceStockLongitudinal" not in params_dict:
+    return False
+  value = params_dict["HondaEnforceStockLongitudinal"]
+  if isinstance(value, str | bytes):
+    value = value.strip().lower()
+  if any(type(value) is type(v) and value == v for v in _PARAM_TRUE):
+    return True
+  if any(type(value) is type(v) and value == v for v in _PARAM_FALSE):
+    return False
+  carlog.warning(f"HondaEnforceStockLongitudinal: unreadable value {value!r}, using the factory ACC")
+  return True
+
+
 def _initialize_honda(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params_dict: dict[str, str]) -> None:
-  if CP.brand == 'honda':
-    honda_stock_long = int(params_dict.get("HondaEnforceStockLongitudinal", 0)) == 1
+  # Nidec only: on Bosch, openpilotLongitudinalControl has already decided pcmCruise, the BOSCH_LONG safety flag, the
+  # LKAS bus and the radar disable, so flipping it here would leave a controller the panda blocks. The param is ignored
+  # there (and on any Honda that is not Nidec), whatever its value.
+  if CP.brand == 'honda' and CP.flags & HondaFlags.NIDEC:
+    honda_stock_long = _honda_stock_longitudinal_param(params_dict)
 
     if honda_stock_long:
       CP.openpilotLongitudinalControl = False
