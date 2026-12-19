@@ -12,6 +12,9 @@ from opendbc.safety.tests.gas_interceptor_common import GasInterceptorSafetyTest
 from opendbc.sunnypilot.car.honda.values_ext import HondaSafetyFlagsSP
 
 HONDA_N_COMMON_TX_MSGS = [[0xE4, 0], [0x194, 0], [0x1FA, 0], [0x30C, 0], [0x33D, 0]]
+# Factory (stock) longitudinal: steering and LKAS HUD as usual, no gas/brake/ACC_HUD, plus the cruise buttons
+# (0x296 SCM_BUTTONS, 4 bytes, on the Odyssey; 0x1A6, 8 bytes, on alt-SCM Nidecs) to cancel/resume the factory ACC
+HONDA_N_STOCK_LONGITUDINAL_TX_MSGS = [[0xE4, 0], [0x194, 0], [0x33D, 0], [0x296, 0], [0x1A6, 0]]
 class Btn:
   NONE = 0
   MAIN = 1
@@ -388,6 +391,152 @@ class TestHondaNidecAltGasInterceptorSafety(GasInterceptorSafetyTest, HondaButto
   def setUp(self):
     self._safety_param_sp = HondaSafetyFlagsSP.GAS_INTERCEPTOR
     super().setUp()
+
+  def _acc_state_msg(self, main_on):
+    values = {"MAIN_ON": main_on, "COUNTER": self.cnt_acc_state % 4}
+    self.__class__.cnt_acc_state += 1
+    return self.packer.make_can_msg_safety("SCM_BUTTONS", self.PT_BUS, values)
+
+  def _button_msg(self, buttons, main_on=False, bus=None):
+    bus = self.PT_BUS if bus is None else bus
+    values = {"CRUISE_BUTTONS": buttons, "MAIN_ON": main_on, "COUNTER": self.cnt_button % 4}
+    self.__class__.cnt_button += 1
+    return self.packer.make_can_msg_safety("SCM_BUTTONS", bus, values)
+class TestHondaNidecStockLongitudinalSafety(HondaPcmEnableBase, TestHondaNidecSafetyBase):
+  """
+    Covers the Honda Nidec safety mode with factory (stock) longitudinal control, as on the 2018 Odyssey: openpilot
+    sends no gas/brake/ACC_HUD and only spams cruise buttons (0x296 SCM_BUTTONS, 4 bytes), while the camera's
+    brake command (0x1FA) and ACC HUD (0x30C) are forwarded to the car.
+  """
+  DBC = "honda_odyssey_exl_2018_generated"
+
+  TX_MSGS = HONDA_N_STOCK_LONGITUDINAL_TX_MSGS
+  FWD_BLACKLISTED_ADDRS = {2: [0xE4, 0x194, 0x33D]}
+  RELAY_MALFUNCTION_ADDRS = {0: (0xE4, 0x194, 0x33D)}
+
+  # the button message openpilot sends on this configuration, and the one it does not
+  BUTTONS_DBC = "honda_odyssey_exl_2018_generated"  # 0x296, 4 bytes
+  OTHER_BUTTONS_DBC = "acura_ilx_2016_can_generated"  # 0x1A6, 8 bytes
+
+  def setUp(self):
+    self._safety_param_sp = HondaSafetyFlagsSP.STOCK_LONGITUDINAL
+    super().setUp()
+    self.button_packers = {dbc: common.CANPackerSafety(dbc) for dbc in (self.BUTTONS_DBC, self.OTHER_BUTTONS_DBC)}
+
+  def _tx_button_msg(self, dbc, button, bus=0):
+    return self.button_packers[dbc].make_can_msg_safety("SCM_BUTTONS", bus, {"CRUISE_BUTTONS": button})
+
+  # Nidec doesn't disengage on falling edge of cruise. See comment in safety_honda.h
+  def test_disable_control_allowed_from_cruise(self):
+    pass
+
+  def test_fwd_hook(self):
+    # Factory ACC owns longitudinal: the camera's brake command (0x1FA), ACC HUD (0x30C) and radar HUD (0x39F) are
+    # forwarded to the car whatever the stock-AEB latch (honda_fwd_brake) says
+    for fwd_brake in (False, True):
+      self.safety.set_honda_fwd_brake(fwd_brake)
+      for addr in (0x1FA, 0x30C, 0x39F):
+        self.assertEqual(0, self.safety.safety_fwd_hook(2, addr), f"{addr=:#x} {fwd_brake=}")
+      common.CarSafetyTest.test_fwd_hook(self)
+
+  def test_cancel_button_tx(self):
+    # the Odyssey's 4-byte 0x296 CANCEL gets through with or without controls allowed (force cancel)
+    for dbc in (self.BUTTONS_DBC, self.OTHER_BUTTONS_DBC):
+      for controls_allowed in (False, True):
+        self.safety.set_controls_allowed(controls_allowed)
+        self.assertTrue(self._tx(self._tx_button_msg(dbc, Btn.CANCEL)), f"{dbc=} {controls_allowed=}")
+
+  def test_other_buttons_tx_only_with_controls_allowed(self):
+    for dbc in (self.BUTTONS_DBC, self.OTHER_BUTTONS_DBC):
+      for btn in range(8):
+        if btn == Btn.CANCEL:
+          continue
+        for controls_allowed in (False, True):
+          self.safety.set_controls_allowed(controls_allowed)
+          self.assertEqual(controls_allowed, self._tx(self._tx_button_msg(dbc, btn)), f"{dbc=} {btn=} {controls_allowed=}")
+
+  def test_buttons_tx_exact_length_and_bus(self):
+    self.safety.set_controls_allowed(True)
+    # 0x296 is 4 bytes and 0x1A6 is 8 bytes; anything else, or any other bus, is blocked
+    for addr, good_len in ((0x296, 4), (0x1A6, 8)):
+      for bus in range(4):
+        for length in (1, 2, 3, 4, 5, 6, 7, 8):
+          msg = common.make_msg(bus, addr, length, dat=bytes([Btn.CANCEL << 5]) + bytes(length - 1))
+          self.assertEqual(bus == 0 and length == good_len, self._tx(msg), f"{addr=:#x} {bus=} {length=}")
+
+  def test_brake_tx_blocked(self):
+    for fwd_brake in (False, True):
+      self.safety.set_honda_fwd_brake(fwd_brake)
+      for controls_allowed in (False, True):
+        self.safety.set_controls_allowed(controls_allowed)
+        for brake in range(self.MAX_BRAKE + 1):
+          self.assertFalse(self._tx(self._send_brake_msg(brake)), f"{brake=} {controls_allowed=} {fwd_brake=}")
+        for aeb_signals in ({"AEB_REQ_1": 1}, {"AEB_REQ_2": 1}, {"AEB_STATUS": 1}):
+          msg = self.packer.make_can_msg_safety("BRAKE_COMMAND", self.PT_BUS, {"COMPUTER_BRAKE": 0, **aeb_signals})
+          self.assertFalse(self._tx(msg), msg=aeb_signals)
+
+  def test_acc_hud_tx_blocked(self):
+    for controls_allowed in (False, True):
+      self.safety.set_controls_allowed(controls_allowed)
+      for pcm_gas in range(0, 256, 3):
+        for pcm_speed in range(0, 100, 7):
+          self.assertFalse(self._tx(self._send_acc_hud_msg(pcm_gas, pcm_speed)), f"{pcm_gas=} {pcm_speed=}")
+      self.assertFalse(self._tx(self._send_acc_hud_msg(0, 0)))
+
+  def test_gas_interceptor_and_bosch_tx_blocked(self):
+    self.safety.set_controls_allowed(True)
+    self.assertFalse(self._tx(common.make_msg(0, 0x200, 6)))
+    self.assertFalse(self._tx(common.make_msg(0, 0xE5, dat=(0x10800004).to_bytes(8, "little"))))
+    self.assertFalse(self._tx(common.make_msg(0, 0x39F, 8)))
+
+  def test_honda_fwd_brake_latching(self):
+    # the stock-AEB latch still follows the camera's brake command; openpilot sends no brake of its own here
+    self.assertTrue(self._rx(self._rx_brake_msg(self.MAX_BRAKE, aeb_req=0)))
+    self.assertFalse(self.safety.get_honda_fwd_brake())
+    self.assertTrue(self._rx(self._rx_brake_msg(1, aeb_req=1)))
+    self.assertTrue(self.safety.get_honda_fwd_brake())
+    self.assertTrue(self._rx(self._rx_brake_msg(0, aeb_req=0)))
+    self.assertFalse(self.safety.get_honda_fwd_brake())
+
+  # openpilot sends no gas/brake/ACC_HUD here: the base class's actuation checks are replaced by the *_blocked tests above
+  def test_acc_hud_safety_check(self):
+    pass
+
+  def test_brake_safety_check(self):
+    pass
+
+  def test_block_aeb(self):
+    pass
+
+  def test_mode_flag_is_cleared_by_other_modes(self):
+    # the stock-longitudinal flag is a sunnypilot safety param: a Bosch or plain Nidec init must not inherit it
+    self.safety.set_current_safety_param_sp(0)
+    self.safety.set_safety_hooks(CarParams.SafetyModel.hondaNidec, 0)
+    self.safety.set_controls_allowed(True)
+    self.assertTrue(self._tx(self._send_brake_msg(0)))
+    for dbc in (self.BUTTONS_DBC, self.OTHER_BUTTONS_DBC):
+      self.assertFalse(self._tx(self._tx_button_msg(dbc, Btn.CANCEL)))
+    self.assertEqual(-1, self.safety.safety_fwd_hook(2, 0x30C))
+
+    # Bosch ignores it: its 4-byte 0x296 stays on the powertrain bus (1) only
+    self.safety.set_current_safety_param_sp(HondaSafetyFlagsSP.STOCK_LONGITUDINAL)
+    self.safety.set_safety_hooks(CarParams.SafetyModel.hondaBosch, 0)
+    odyssey_buttons = "honda_odyssey_exl_2018_generated"
+    self.assertTrue(self._tx(self._tx_button_msg(odyssey_buttons, Btn.CANCEL, bus=1)))
+    self.assertFalse(self._tx(self._tx_button_msg(odyssey_buttons, Btn.CANCEL, bus=0)))
+    self.assertEqual(-1, self.safety.safety_fwd_hook(2, 0xE5))
+
+
+class TestHondaNidecAltStockLongitudinalSafety(TestHondaNidecStockLongitudinalSafety):
+  """
+    Covers the Honda Nidec safety mode with alt SCM messages and factory (stock) longitudinal control: the cruise
+    buttons are 0x1A6, 8 bytes
+  """
+  DBC = "acura_ilx_2016_can_generated"
+  SAFETY_PARAM = HondaSafetyFlags.NIDEC_ALT
+
+  BUTTONS_DBC = "acura_ilx_2016_can_generated"
+  OTHER_BUTTONS_DBC = "honda_odyssey_exl_2018_generated"
 
   def _acc_state_msg(self, main_on):
     values = {"MAIN_ON": main_on, "COUNTER": self.cnt_acc_state % 4}

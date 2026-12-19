@@ -419,6 +419,7 @@ typedef struct {
   bool gm_non_acc;
 
   bool honda_nidec_hybrid;
+  bool honda_stock_longitudinal;  // factory ACC does gas/brake, openpilot only steers and spams cruise buttons
 
   bool hyundai_escc;
   bool hyundai_longitudinal_main_cruise_toggleable;
