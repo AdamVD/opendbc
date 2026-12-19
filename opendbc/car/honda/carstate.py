@@ -20,6 +20,20 @@ BUTTONS_DICT = {CruiseButtons.RES_ACCEL: ButtonType.accelCruise, CruiseButtons.D
 SETTINGS_BUTTONS_DICT = {CruiseSettings.DISTANCE: ButtonType.gapAdjustCruise, CruiseSettings.LKAS: ButtonType.lkas}
 
 
+# 2018 Odyssey: on a hard driver pull the rack can go STEER_STATUS 2 -> 4 -> 3 at any speed (9 times in 117 h of logs,
+# at 26-66 mph). In 3 it gives no LKAS torque, and it leaves 3 only once the LKAS request has been off for 1.0 s
+# (9 of 9; never on its own with the request held, up to 224 s). Below this speed 3 keeps its ordinary meaning.
+RACK_LOCKOUT_MIN_SPEED = 5.0  # m/s
+
+
+def update_rack_lockout(latched: bool, steer_status: str, v_ego: float) -> bool:
+  """True while the EPS reports LOW_SPEED_LOCKOUT and that state was entered, or seen, above RACK_LOCKOUT_MIN_SPEED.
+  Latched until the status changes, so slowing down while locked out does not bring the request back."""
+  if steer_status != "LOW_SPEED_LOCKOUT":
+    return False
+  return latched or v_ego > RACK_LOCKOUT_MIN_SPEED
+
+
 class CarState(CarStateBase, CarStateExt):
   def __init__(self, CP, CP_SP):
     CarStateBase.__init__(self, CP, CP_SP)
@@ -43,6 +57,7 @@ class CarState(CarStateBase, CarStateExt):
     self.brake_switch_prev = False
     self.brake_switch_active = False
     self.low_speed_alert = False
+    self.rack_lockout = False
 
     self.dynamic_v_cruise_units = self.CP.carFingerprint in (HONDA_BOSCH_RADARLESS | HONDA_BOSCH_ALT_RADAR |
                                                              HONDA_BOSCH_TJA_CONTROL | HONDA_BOSCH_CANFD)
@@ -127,6 +142,11 @@ class CarState(CarStateBase, CarStateExt):
       # NO_TORQUE_ALERT_2 can be caused by bump or steering nudge from driver
       # FIXME: the stock camera stops steering on NO_TORQUE_ALERT_1
       ret.steerFaultTemporary = steer_status not in ("NORMAL", "LOW_SPEED_LOCKOUT", "TJA_LOW_SPEED_LOCKOUT", "NO_TORQUE_ALERT_2")
+      if self.CP.carFingerprint == CAR.HONDA_ODYSSEY:
+        # a lockout at speed is a fault: the request has to drop for the rack to come back
+        self.rack_lockout = update_rack_lockout(self.rack_lockout, steer_status, ret.vEgo)
+        ret.steerFaultTemporary = ret.steerFaultTemporary or self.rack_lockout
+        ret_sp.steerRackLockout = self.rack_lockout
 
     if (self.CP.carFingerprint == CAR.ACURA_MDX_4G) and (steer_status == "TJA_LOW_SPEED_LOCKOUT"):
       ret.steerFaultPermanent = False

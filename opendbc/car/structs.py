@@ -175,3 +175,6 @@ class CarStateSP:
   transTargetGear: int = auto_field()
   transActualGear: int = auto_field()
   transShiftActive: bool = auto_field()
+
+  # Honda Odyssey: EPS reports LOW_SPEED_LOCKOUT above low speed (no LKAS torque until the request has been off 1 s)
+  steerRackLockout: bool = auto_field()
