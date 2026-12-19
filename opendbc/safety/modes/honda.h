@@ -355,8 +355,11 @@ static safety_config honda_nidec_init(uint16_t param) {
   bool enable_nidec_alt = GET_FLAG(param, HONDA_PARAM_NIDEC_ALT);
 
   safety_setup.honda_nidec_hybrid = GET_FLAG(safety_setup.current_safety_param_sp, HONDA_PARAM_SP_NIDEC_HYBRID);
-  safety_setup.enable_gas_interceptor = GET_FLAG(safety_setup.current_safety_param_sp, HONDA_PARAM_GAS_INTERCEPTOR);
   safety_setup.honda_stock_longitudinal = GET_FLAG(safety_setup.current_safety_param_sp, HONDA_PARAM_SP_STOCK_LONGITUDINAL);
+  // sunnypilot: the factory ACC wins over the gas interceptor. With both bits set, the interceptor is not read
+  // (no 0x201 RX check, no interceptor gas-pressed), controls follow the PCM, and the factory-ACC TX list applies
+  safety_setup.enable_gas_interceptor = GET_FLAG(safety_setup.current_safety_param_sp, HONDA_PARAM_GAS_INTERCEPTOR) &&
+                                        !safety_setup.honda_stock_longitudinal;
 
   if (enable_nidec_alt) {
     // For Nidecs with main on signal on an alternate msg (missing 0x326)

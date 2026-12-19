@@ -418,8 +418,10 @@ class TestHondaNidecStockLongitudinalSafety(HondaPcmEnableBase, TestHondaNidecSa
   BUTTONS_DBC = "honda_odyssey_exl_2018_generated"  # 0x296, 4 bytes
   OTHER_BUTTONS_DBC = "acura_ilx_2016_can_generated"  # 0x1A6, 8 bytes
 
+  SAFETY_PARAM_SP = HondaSafetyFlagsSP.STOCK_LONGITUDINAL
+
   def setUp(self):
-    self._safety_param_sp = HondaSafetyFlagsSP.STOCK_LONGITUDINAL
+    self._safety_param_sp = self.SAFETY_PARAM_SP
     super().setUp()
     self.button_packers = {dbc: common.CANPackerSafety(dbc) for dbc in (self.BUTTONS_DBC, self.OTHER_BUTTONS_DBC)}
 
@@ -549,6 +551,26 @@ class TestHondaNidecAltStockLongitudinalSafety(TestHondaNidecStockLongitudinalSa
     self.__class__.cnt_button += 1
     return self.packer.make_can_msg_safety("SCM_BUTTONS", bus, values)
 # ********************* Honda Bosch **********************
+
+class TestHondaNidecStockLongitudinalInterceptorSafety(TestHondaNidecStockLongitudinalSafety):
+  """
+    Factory ACC with the gas interceptor bit also set (a Nidec with a pedal interceptor, or a stray 0x201 at
+    fingerprinting): the factory ACC wins. Everything above must hold unchanged: no openpilot gas (0x200), brake or
+    ACC HUD, CANCEL permitted, the camera's 0x1FA/0x30C forwarded, controls follow the PCM.
+  """
+  SAFETY_PARAM_SP = HondaSafetyFlagsSP.STOCK_LONGITUDINAL | HondaSafetyFlagsSP.GAS_INTERCEPTOR
+
+  def test_interceptor_is_not_read(self):
+    # the interceptor's 0x201 is not read in this mode: a pedal reading far above the interceptor threshold is no gas
+    # press
+    for _ in range(10):
+      self.assertTrue(self._rx(self.packer.make_can_msg_safety("GAS_SENSOR", 0, {"INTERCEPTOR_GAS": 1000, "INTERCEPTOR_GAS2": 1000})))
+      self.assertFalse(self.safety.get_gas_pressed_prev())
+
+
+class TestHondaNidecAltStockLongitudinalInterceptorSafety(TestHondaNidecAltStockLongitudinalSafety):
+  SAFETY_PARAM_SP = HondaSafetyFlagsSP.STOCK_LONGITUDINAL | HondaSafetyFlagsSP.GAS_INTERCEPTOR
+
 class TestHondaBoschSafetyBase(HondaBase):
   DBC = "honda_civic_hatchback_ex_2017_can_generated"
   SAFETY_MODEL = CarParams.SafetyModel.hondaBosch

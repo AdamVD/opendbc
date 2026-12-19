@@ -1138,8 +1138,8 @@ class SafetyTest(SafetyTestBase):
               continue
             if attr.startswith('TestFord') and current_test.startswith('TestFord'):
               continue
-            # sunnypilot: the two Honda Nidec stock longitudinal configurations share one TX list
-            if {attr, current_test}.issubset({'TestHondaNidecStockLongitudinalSafety', 'TestHondaNidecAltStockLongitudinalSafety'}):
+            # sunnypilot: the Honda Nidec stock longitudinal configurations share one TX list
+            if all(t.startswith('TestHondaNidec') and 'StockLongitudinal' in t for t in (attr, current_test)):
               continue
             if attr.startswith('TestChryslerRamHD') and current_test.startswith('TestChryslerRamHD'):
               continue

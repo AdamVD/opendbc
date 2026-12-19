@@ -16,7 +16,8 @@ from opendbc.car.can_definitions import CanRecvCallable, CanSendCallable
 from opendbc.car.chrysler.values import ChryslerFlags
 from opendbc.car.ford.values import FordFlags
 from opendbc.car.gm.values import GMFlags
-from opendbc.car.honda.values import HondaFlags
+from opendbc.car.common.conversions import Conversions as CV
+from opendbc.car.honda.values import CAR as HONDA, HondaFlags
 from opendbc.car.hyundai.values import HyundaiFlags
 from opendbc.car.subaru.values import SubaruFlags
 from opendbc.car.toyota.values import ToyotaFlags, ToyotaSafetyFlags
@@ -221,6 +222,24 @@ def _initialize_honda(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params_
       CP.openpilotLongitudinalControl = False
       CP_SP.flags |= HondaFlagsSP.STOCK_LONGITUDINAL.value
       CP_SP.safetyParam |= HondaSafetyFlagsSP.STOCK_LONGITUDINAL
+
+      # the factory ACC wins over a gas interceptor (0x201 seen at fingerprinting): undo what the interceptor detection
+      # in honda/interface.py _get_params_sp set, so CarParams/CarParamsSP are exactly those of the same car without it
+      if CP_SP.enableGasInterceptor:
+        CP_SP.enableGasInterceptor = False
+        CP_SP.safetyParam &= ~int(HondaSafetyFlagsSP.GAS_INTERCEPTOR)
+        CP.pcmCruise = True
+        CP.autoResumeSng, CP.minEnableSpeed = _honda_nidec_resume_and_enable_speed(CP.carFingerprint)
+
+
+def _honda_nidec_resume_and_enable_speed(candidate) -> tuple[bool, float]:
+  """(autoResumeSng, minEnableSpeed) of a Nidec without the gas interceptor: honda/interface.py _get_params, then the
+  Clarity override in _get_params_sp. Kept equal to them by test_factory_acc_wins_over_the_gas_interceptor."""
+  if candidate in (HONDA.HONDA_CIVIC, HONDA.HONDA_CLARITY):
+    return True, -1.
+  if candidate == HONDA.HONDA_ODYSSEY_TWN:
+    return False, 19. * CV.MPH_TO_MS
+  return False, 25.51 * CV.MPH_TO_MS
 
 
 def _initialize_toyota(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params_dict: dict[str, str]) -> None:

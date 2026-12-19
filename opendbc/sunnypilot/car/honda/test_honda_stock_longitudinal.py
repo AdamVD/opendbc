@@ -76,6 +76,23 @@ class TestHondaStockLongitudinalParams(unittest.TestCase):
         self.assertTrue(CP.pcmCruise)
         self.assertEqual(HondaSafetyFlagsSP.STOCK_LONGITUDINAL, CP_SP.safetyParam & HondaSafetyFlagsSP.STOCK_LONGITUDINAL)
 
+  def test_factory_acc_wins_over_the_gas_interceptor(self):
+    # a 0x201 on the powertrain bus at fingerprinting (pedal interceptor, or a stray frame) must not turn the factory-ACC
+    # mode into an interceptor configuration: CarParams/CarParamsSP exactly as without the 0x201
+    for car in NIDEC_CARS:
+      with self.subTest(car=car):
+        _, CP_ref, CP_SP_ref = get_interface(car, [{PARAM: True}])
+        _, CP, CP_SP = get_interface(car, [{PARAM: True}], extra_addrs=(0x201,))
+        self.assertFalse(CP_SP.enableGasInterceptor)
+        self.assertFalse(CP_SP.safetyParam & HondaSafetyFlagsSP.GAS_INTERCEPTOR)
+        self.assertEqual(CP_ref.to_dict(), CP.to_dict())
+        self.assertEqual(CP_SP_ref, CP_SP)
+        # mode off: the base's interceptor detection, unchanged
+        _, CP, CP_SP = get_interface(car, [{PARAM: False}], extra_addrs=(0x201,))
+        self.assertTrue(CP_SP.enableGasInterceptor)
+        self.assertTrue(CP_SP.safetyParam & HondaSafetyFlagsSP.GAS_INTERCEPTOR)
+        self.assertFalse(CP.pcmCruise)
+
   def test_other_hondas_ignore_the_param(self):
     # Bosch (and anything not Nidec): CarParams and CarParamsSP identical to the base whatever the value
     for car in OTHER_HONDAS:
@@ -172,16 +189,17 @@ class TestHondaStockLongitudinalTx(unittest.TestCase):
     self.assertFalse(self.safety.safety_tx_hook(libsafety_py.make_CANPacket(addr, bus, dat)))
 
   def _scenarios(self, seconds=1.0):
-    """idle; steering + longitudinal with controls allowed; cancel with controls off. Every frame must pass the panda."""
-    sent = self._run(structs.CarControl().as_reader(), seconds)
+    """idle; steering + longitudinal with controls allowed (accel +1, -2); cancel with controls off.
+    Every frame must pass the panda. Returns the frames of each phase."""
+    phases = [self._run(structs.CarControl().as_reader(), seconds)]
     self.safety.set_controls_allowed(True)
     for accel in (1.0, -2.0):
       CC = structs.CarControl(latActive=True, enabled=True, longActive=True, actuators=structs.CarControl.Actuators(torque=0.5, accel=accel))
-      sent += self._run(CC.as_reader(), seconds)
+      phases.append(self._run(CC.as_reader(), seconds))
     self.safety.set_cruise_engaged_prev(True)
     self.safety.set_controls_allowed(False)
-    sent += self._run(structs.CarControl(cruiseControl=structs.CarControl.CruiseControl(cancel=True)).as_reader(), seconds)
-    return sent
+    phases.append(self._run(structs.CarControl(cruiseControl=structs.CarControl.CruiseControl(cancel=True)).as_reader(), seconds))
+    return phases
 
   def test_other_hondas_frames_identical_with_the_param(self):
     # Bosch with and without alpha longitudinal: what the controller sends does not depend on the param, and the panda
@@ -194,6 +212,19 @@ class TestHondaStockLongitudinalTx(unittest.TestCase):
           with self.subTest(car=car, alpha_long=alpha_long, value=value):
             self._setup(car, value, alpha_long)
             self.assertEqual(sent_off, self._scenarios())
+
+  def test_every_nidec_mode_on_is_accepted_by_the_panda(self):
+    # controller -> panda for every Nidec platform in factory-ACC mode, with and without a 0x201 seen at fingerprinting
+    for car in NIDEC_CARS:
+      for extra_addrs in ((), (0x201,)):
+        with self.subTest(car=car, extra_addrs=extra_addrs):
+          self._setup(car, True, extra_addrs=extra_addrs)
+          phases = self._scenarios()  # asserts the panda accepts every frame
+          self.assertFalse(OPENPILOT_LONG_ADDRS & {addr for phase in phases for addr, _, _ in phase})
+          # the cancel phase sends a button frame every frame, all CANCEL
+          cancel = [(addr, dat) for addr, dat, _ in phases[-1] if addr in (0x296, 0x1A6)]
+          self.assertEqual(round(1.0 / DT_CTRL), len(cancel))
+          self.assertTrue(all((dat[0] >> 5) & 0x7 == CANCEL for _, dat in cancel))
 
   def test_odyssey_mode_off_is_openpilot_longitudinal(self):
     # mode off: the base's own Nidec openpilot longitudinal path, accepted by the base's safety TX list
