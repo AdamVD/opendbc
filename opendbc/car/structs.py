@@ -166,3 +166,6 @@ class CarControlSP:
 @auto_dataclass
 class CarStateSP:
   speedLimit: float = auto_field()
+  # Honda Odyssey: EPS in LOW_SPEED_LOCKOUT above low speed (no LKAS torque), or within 1 s of leaving it; the
+  # LKAS request is held off (carState.steerFaultTemporary) for as long as this is set
+  steerRackLockout: bool = auto_field()

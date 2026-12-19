@@ -2,7 +2,7 @@ import numpy as np
 from collections import defaultdict
 
 from opendbc.can import CANDefine, CANParser
-from opendbc.car import Bus, create_button_events, structs
+from opendbc.car import DT_CTRL, Bus, create_button_events, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.honda.hondacan import CanBus
 from opendbc.car.honda.values import CAR, DBC, STEER_THRESHOLD, HondaFlags, CruiseButtons, CruiseSettings, \
@@ -17,6 +17,31 @@ ButtonType = structs.CarState.ButtonEvent.Type
 BUTTONS_DICT = {CruiseButtons.RES_ACCEL: ButtonType.accelCruise, CruiseButtons.DECEL_SET: ButtonType.decelCruise,
                 CruiseButtons.MAIN: ButtonType.mainCruise, CruiseButtons.CANCEL: ButtonType.cancel}
 SETTINGS_BUTTONS_DICT = {CruiseSettings.DISTANCE: ButtonType.gapAdjustCruise, CruiseSettings.LKAS: ButtonType.lkas}
+
+# 2018 Odyssey: on a hard driver pull the rack can go STEER_STATUS (2 ->) 4 -> 3 at any speed (9 times in 117 h of
+# lane-assist-on logs, at 23-66 mph). In 3 it gives no LKAS torque (CONTROL_ACTIVE 0 on every such frame). With the
+# request held it stayed there (3-223 s); it left 3 1.00-1.02 s after the LKAS request went off (14 of 14, 9 of them at
+# speed), or later if the driver was still pulling harder than ~2,500-3,000 counts. Below RACK_LOCKOUT_MIN_SPEED 3 keeps
+# its ordinary meaning (863 key-on / standstill runs, none above 0.81 m/s).
+RACK_LOCKOUT_MIN_SPEED = 5.0  # m/s
+# The request stays off this long after the rack has left 3: the soonest recorded re-request after a lockout that the
+# rack accepted came 0.95 s after it cleared; nothing in the logs shows what an immediate one does.
+RACK_LOCKOUT_RESUME_DELAY = 1.0  # s
+
+
+def update_rack_lockout(latched: bool, steer_status: str, v_ego: float) -> bool:
+  """True while the EPS reports LOW_SPEED_LOCKOUT and that state was entered, or seen, above RACK_LOCKOUT_MIN_SPEED.
+  Latched until the status changes, so slowing down while locked out does not bring the request back."""
+  if steer_status != "LOW_SPEED_LOCKOUT":
+    return False
+  return latched or v_ego > RACK_LOCKOUT_MIN_SPEED
+
+
+def step_rack_lockout(latched: bool, resume_timer: float, steer_status: str, v_ego: float, dt: float = DT_CTRL) -> tuple[bool, float]:
+  """One carState step. Returns (latched, resume_timer); the request must stay off while latched or resume_timer > 0."""
+  latched = update_rack_lockout(latched, steer_status, v_ego)
+  resume_timer = RACK_LOCKOUT_RESUME_DELAY if latched else max(resume_timer - dt, 0.0)
+  return latched, resume_timer
 
 
 class CarState(CarStateBase, CarStateExt):
@@ -42,6 +67,8 @@ class CarState(CarStateBase, CarStateExt):
     self.brake_switch_prev = False
     self.brake_switch_active = False
     self.low_speed_alert = False
+    self.rack_lockout = False
+    self.rack_lockout_resume_timer = 0.0
 
     self.dynamic_v_cruise_units = bool(self.CP.flags & (HondaFlags.BOSCH_RADARLESS | HondaFlags.BOSCH_ALT_RADAR | HondaFlags.BOSCH_CANFD))
     self.cruise_setting = 0
@@ -111,6 +138,12 @@ class CarState(CarStateBase, CarStateExt):
       # NO_TORQUE_ALERT_2 can be caused by bump or steering nudge from driver
       # FIXME: the stock camera stops steering on NO_TORQUE_ALERT_1
       ret.steerFaultTemporary = steer_status not in ("NORMAL", "LOW_SPEED_LOCKOUT", "NO_TORQUE_ALERT_2")
+      if self.CP.carFingerprint == CAR.HONDA_ODYSSEY:
+        # a lockout at speed is a fault: the request has to drop for the rack to come back
+        self.rack_lockout, self.rack_lockout_resume_timer = step_rack_lockout(self.rack_lockout, self.rack_lockout_resume_timer,
+                                                                              steer_status, ret.vEgo)
+        ret_sp.steerRackLockout = self.rack_lockout or self.rack_lockout_resume_timer > 0.0
+        ret.steerFaultTemporary = ret.steerFaultTemporary or ret_sp.steerRackLockout
 
     if (self.CP.carFingerprint == CAR.ACURA_MDX_4G) and (steer_status == "TJA_LOW_SPEED_LOCKOUT"):
       ret.steerFaultPermanent = False
